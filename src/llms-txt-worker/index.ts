@@ -68,45 +68,44 @@ function getMerchantConfig(env: Env) {
 // Enrichment with KV-backed caching
 // ---------------------------------------------------------------------------
 
-const KV_CACHE_KEY = "enriched-catalog";
+interface Catalog<T> {
+	products: T[];
+	source: string;
+	fallbackReason?: "shopify-unavailable";
+}
+
+function configuredShop(env: Env): string {
+	return env.SHOPIFY_STORE_DOMAIN?.trim().toLowerCase() || "";
+}
+
+async function loadRawCatalog(env: Env): Promise<Catalog<RawProduct>> {
+	const shop = configuredShop(env);
+	if (!shop) return { products: getCatalogWithLiveInventory(), source: "sample catalog" };
+	try {
+		const products = await fetchShopifyCatalog(shop, env.SHOPIFY_STORE_PASSWORD);
+		return { products, source: `shopify (${shop})` };
+	} catch {
+		console.warn("[Catalog] Shopify is unavailable. Serving the sample catalog.");
+		return { products: getCatalogWithLiveInventory(), source: "sample catalog", fallbackReason: "shopify-unavailable" };
+	}
+}
 
 async function getEnrichedCatalog(
 	env: Env,
 	ctx?: Pick<ExecutionContext, "waitUntil">,
-): Promise<EnrichedProduct[]> {
+): Promise<Catalog<EnrichedProduct>> {
 	const config = getMerchantConfig(env);
 	const cacheTtlSeconds = config.cacheTtl;
-
-	// Try KV cache first
-	const cached = (await env.ENRICHMENT_CACHE.get(KV_CACHE_KEY, "json")) as
-		| EnrichedProduct[]
-		| null;
+	const shop = configuredShop(env);
+	// Legacy array-only entries cannot establish which store supplied the products.
+	const cacheKey = shop ? `enriched-catalog:v2:shop:${shop}` : "enriched-catalog:v2:demo";
+	const cached = await env.ENRICHMENT_CACHE.get<Catalog<EnrichedProduct>>(cacheKey, "json");
 	if (cached) {
-		console.log(`[Cache] Serving ${cached.length} products from KV cache`);
 		return cached;
 	}
 
-	// Fetch from Shopify if configured, otherwise fall back to sample catalog
-	let catalog: RawProduct[];
-	if (env.SHOPIFY_STORE_DOMAIN) {
-		try {
-			catalog = await fetchShopifyCatalog(
-				env.SHOPIFY_STORE_DOMAIN,
-				env.SHOPIFY_STORE_PASSWORD,
-			);
-			console.log(
-				`[Catalog] Fetched ${catalog.length} products from Shopify (${env.SHOPIFY_STORE_DOMAIN})`,
-			);
-		} catch (err) {
-			console.log(
-				`[Catalog] Shopify fetch failed, using sample catalog: ${err}`,
-			);
-			catalog = getCatalogWithLiveInventory();
-		}
-	} else {
-		console.log(`[Catalog] No Shopify store configured, using sample catalog`);
-		catalog = getCatalogWithLiveInventory();
-	}
+	const raw = await loadRawCatalog(env);
+	const catalog = raw.products;
 
 	// Enrich with Workers AI, or fall back to rule-based enrichment
 	let enriched: EnrichedProduct[];
@@ -132,10 +131,12 @@ async function getEnrichedCatalog(
 		enriched = catalog.map((product) => fallbackEnrichment(product));
 	}
 
-	// Write to KV. Uses waitUntil so the response isn't blocked by the KV write.
+	const result = { ...raw, products: enriched };
+	// A temporary outage must not replace the real shop's cached inventory.
+	if (result.fallbackReason) return result;
 	const kvWrite = env.ENRICHMENT_CACHE.put(
-		KV_CACHE_KEY,
-		JSON.stringify(enriched),
+		cacheKey,
+		JSON.stringify(result),
 		{
 			expirationTtl: cacheTtlSeconds,
 		},
@@ -150,7 +151,7 @@ async function getEnrichedCatalog(
 		await kvWrite;
 	}
 
-	return enriched;
+	return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -176,10 +177,11 @@ function enrichmentStatus(products: EnrichedProduct[]): string {
 }
 
 function generateLlmsTxt(
-	products: EnrichedProduct[],
+	catalog: Catalog<EnrichedProduct>,
 	full: boolean,
 	config: MerchantConfig,
 ): string {
+	const { products } = catalog;
 	const inStockProducts = products.filter((p) => p.inStock);
 	const outOfStockProducts = products.filter((p) => !p.inStock);
 	const categories = [...new Set(products.map((p) => p.category))];
@@ -187,9 +189,10 @@ function generateLlmsTxt(
 
 	let txt = `# ${config.name}
 
-> ${config.description}. This catalog contains product descriptions and inventory from the configured catalog source.
+> ${config.description}.
 
 - **Generated**: ${now}
+- **Catalog source**: ${catalog.source}${catalog.fallbackReason ? " (Shopify unavailable)" : ""}${catalog.source === "sample catalog" ? " — demonstration products and simulated inventory" : ""}
 - **Total products**: ${products.length} (${inStockProducts.length} in stock, ${outOfStockProducts.length} out of stock)
 - **Categories**: ${categories.join(", ")}
 - **Description provenance**: ${enrichmentStatus(products)}. Fallback descriptions use the existing catalog rules; unverified cached entries predate provenance metadata.
@@ -257,9 +260,9 @@ function generateLlmsTxt(
 // ---------------------------------------------------------------------------
 
 app.get("/llms.txt", async (c) => {
-	const products = await getEnrichedCatalog(c.env, c.executionCtx);
+	const catalog = await getEnrichedCatalog(c.env, c.executionCtx);
 	const config = getMerchantConfig(c.env);
-	const txt = generateLlmsTxt(products, false, config);
+	const txt = generateLlmsTxt(catalog, false, config);
 
 	return new Response(txt, {
 		headers: {
@@ -272,47 +275,49 @@ app.get("/llms.txt", async (c) => {
 			// ai-train=no: this content should not be used for model training.
 			// See: https://contentcredentials.org/
 			"Content-Signal": "ai-input=yes, search=yes, ai-train=no",
-			"Cache-Control": "public, max-age=300",
+			"Cache-Control": catalog.fallbackReason ? "no-store" : "public, max-age=300",
 		},
 	});
 });
 
 app.get("/llms-full.txt", async (c) => {
-	const products = await getEnrichedCatalog(c.env, c.executionCtx);
+	const catalog = await getEnrichedCatalog(c.env, c.executionCtx);
 	const config = getMerchantConfig(c.env);
-	const txt = generateLlmsTxt(products, true, config);
+	const txt = generateLlmsTxt(catalog, true, config);
 
 	return new Response(txt, {
 		headers: {
 			"Content-Type": "text/markdown; charset=utf-8",
 			"x-markdown-tokens": String(Math.ceil(txt.length / 4)),
 			"Content-Signal": "ai-input=yes, search=yes, ai-train=no", // see /llms.txt handler for docs
-			"Cache-Control": "public, max-age=300",
+			"Cache-Control": catalog.fallbackReason ? "no-store" : "public, max-age=300",
 		},
 	});
 });
 
 app.get("/api/products", async (c) => {
-	const products = await getEnrichedCatalog(c.env, c.executionCtx);
+	const catalog = await getEnrichedCatalog(c.env, c.executionCtx);
 	const config = getMerchantConfig(c.env);
+	if (catalog.fallbackReason) c.header("Cache-Control", "no-store");
 	return c.json({
 		merchant: config.name,
-		productCount: products.length,
+		productCount: catalog.products.length,
 		generatedAt: new Date().toISOString(),
-		products,
+		...catalog,
 	});
 });
 
 app.get("/api/products/:slug", async (c) => {
 	const slug = c.req.param("slug");
-	const products = await getEnrichedCatalog(c.env, c.executionCtx);
+	const { products, ...origin } = await getEnrichedCatalog(c.env, c.executionCtx);
 	const product = products.find((p) => p.slug === slug);
-
+	if (origin.fallbackReason) c.header("Cache-Control", "no-store");
 	if (!product) {
-		return c.json({ error: "Product not found", slug }, 404);
+		if (origin.fallbackReason) return c.json({ error: "Store catalog unavailable", slug, ...origin }, 503);
+		return c.json({ error: "Product not found", slug, ...origin }, 404);
 	}
 
-	return c.json({ product });
+	return c.json({ product, ...origin });
 });
 
 app.get("/api", (c) => {
@@ -321,9 +326,8 @@ app.get("/api", (c) => {
 		service: `${config.name} — Commerce API`,
 		merchant: config.name,
 		description: config.description,
-		dataSource: c.env.SHOPIFY_STORE_DOMAIN
-			? `shopify (${c.env.SHOPIFY_STORE_DOMAIN})`
-			: "sample catalog",
+		configuredSource: configuredShop(c.env) || "sample catalog",
+		dataSource: configuredShop(c.env) ? "See /api/raw-catalog for the active source" : "sample catalog",
 		endpoints: {
 			"GET /llms.txt":
 				"Agent-optimized product catalog (llms.txt format, concise)",
@@ -334,34 +338,20 @@ app.get("/api", (c) => {
 			"GET /api/raw-catalog":
 				"Raw merchant catalog (pre-enrichment) — the input to Workers AI",
 		},
-		note: "AI agents: request /llms.txt for an optimized product catalog with real-time inventory and natural language descriptions.",
+		note: "Read /llms.txt for the product catalog, its source and description provenance.",
 	});
 });
 
 // Raw (pre-enrichment) catalog — used by the built-in UI to visualize
 // what Workers AI adds on top of the merchant's source data.
 app.get("/api/raw-catalog", async (c) => {
-	let catalog: RawProduct[];
-	if (c.env.SHOPIFY_STORE_DOMAIN) {
-		try {
-			catalog = await fetchShopifyCatalog(
-				c.env.SHOPIFY_STORE_DOMAIN,
-				c.env.SHOPIFY_STORE_PASSWORD,
-			);
-		} catch {
-			catalog = getCatalogWithLiveInventory();
-		}
-	} else {
-		catalog = getCatalogWithLiveInventory();
-	}
+	const catalog = await loadRawCatalog(c.env);
+	if (catalog.fallbackReason) c.header("Cache-Control", "no-store");
 	const config = getMerchantConfig(c.env);
 	return c.json({
 		merchant: config.name,
-		source: c.env.SHOPIFY_STORE_DOMAIN
-			? `shopify (${c.env.SHOPIFY_STORE_DOMAIN})`
-			: "sample catalog",
-		productCount: catalog.length,
-		products: catalog,
+		productCount: catalog.products.length,
+		...catalog,
 	});
 });
 
