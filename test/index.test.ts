@@ -11,15 +11,78 @@ describe("catalog origin at the HTTP endpoints", () => {
 			get: async (key: string) => JSON.parse(records.get(key) ?? "null"),
 			put: async (key: string, value: string) => { records.set(key, value); },
 		} as unknown as KVNamespace;
-		return async (path: string, shop: string) => {
+		return async (path: string, shop: string, options: { AI?: Ai; STORE_CURRENCY?: string } = {}) => {
 			const ctx = createExecutionContext();
 			const response = await worker.request(path, {}, {
-				ENRICHMENT_CACHE: kv, SHOPIFY_STORE_DOMAIN: shop,
+				ENRICHMENT_CACHE: kv, SHOPIFY_STORE_DOMAIN: shop, ...options,
 			}, ctx);
 			await waitOnExecutionContext(ctx);
 			return response;
 		};
 	}
+
+	const shop = "books.myshopify.com";
+	const book = {
+		handle: "hardcover", title: "Hardcover", body_html: "A book", tags: [], options: [],
+		product_type: "Books", variants: [{ price: "19.95", available: true, grams: 0 }],
+	};
+	const storePage = (url: string) => Response.json({
+		products: new URL(url).searchParams.get("page") === "1" ? [book] : [],
+	});
+
+	it("skips model calls during a store outage and resumes once on recovery", async () => {
+		const request = client();
+		const run = vi.fn(async () => ({ response: JSON.stringify({ agentSummary: "A bound book." }) }));
+		const options = { AI: { run } as unknown as Ai, STORE_CURRENCY: "EUR" };
+		const fetchStore = vi.fn(async (_url: string) => new Response(null, { status: 503 }));
+		vi.stubGlobal("fetch", fetchStore);
+
+		const degraded = await request("/api/products", shop, options);
+		const markdown = await request("/llms.txt", shop, options);
+		expect(run).toHaveBeenCalledTimes(0);
+		expect(degraded.headers.get("cache-control")).toBe("no-store");
+		expect(await degraded.json()).toMatchObject({
+			fallbackReason: "shopify-unavailable",
+			products: expect.arrayContaining([expect.objectContaining({
+				currency: "USD", enrichment: { mode: "fallback", reason: "shopify-unavailable" },
+			})]),
+		});
+		expect(await markdown.text()).toContain("All prices in USD");
+
+		fetchStore.mockImplementation(async (url: string) => storePage(url));
+		for (let i = 0; i < 2; i++) {
+			const recovered = await request("/api/products/hardcover", shop, options);
+			expect(await recovered.json()).toMatchObject({
+				source: `shopify (${shop})`, product: { currency: "EUR", enrichment: { mode: "model" } },
+			});
+		}
+		expect(run).toHaveBeenCalledTimes(1);
+		expect(run).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+			messages: expect.arrayContaining([expect.objectContaining({
+				role: "user", content: expect.stringContaining("Price: EUR 19.95"),
+			})]),
+		}), expect.anything());
+	});
+
+	it("preserves the source currency and distinguishes available variants from units", async () => {
+		const request = client();
+		vi.stubGlobal("fetch", (url: string) => storePage(url));
+		const options = { STORE_CURRENCY: "EUR" };
+		for (const path of ["/api/raw-catalog", "/api/products"]) {
+			expect(await (await request(path, shop, options)).json()).toMatchObject({
+				products: [{ price: 19.95, currency: "EUR", stockCount: 1, stockCountUnit: "variants" }],
+			});
+		}
+		for (const path of ["/llms.txt", "/llms-full.txt"]) {
+			const text = await (await request(path, shop, options)).text();
+			expect(text).toContain("**Price**: EUR 19.95");
+			expect(text).toContain("1 variant available");
+			expect(text).toContain("Priced at EUR 19.95");
+			expect(text).toContain("[Raw product catalog JSON](/api/raw-catalog)");
+		}
+		expect(await (await request("/api/products/hardcover", shop, { STORE_CURRENCY: "GBP" })).json())
+			.toMatchObject({ product: { currency: "GBP" } });
+	});
 
 	it("labels a fallback on every surface and retries the store when it recovers", async () => {
 		const request = client();

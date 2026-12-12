@@ -23,6 +23,7 @@
 import { Hono } from "hono";
 import { getCatalogWithLiveInventory } from "../lib/catalog";
 import { fetchShopifyCatalog } from "../lib/shopify";
+import { formatAvailability, formatPrice } from "../lib/product-display";
 import { enrichCatalog, fallbackEnrichment } from "../enrichment";
 import type { RawProduct, EnrichedProduct } from "../lib/types";
 
@@ -56,7 +57,7 @@ function getMerchantConfig(env: Env) {
 		description:
 			env.MERCHANT_DESCRIPTION ||
 			"Product catalog powered by Commerce llms.txt",
-		currency: env.STORE_CURRENCY || "USD",
+		currency: env.STORE_CURRENCY?.trim().toUpperCase() || "USD",
 		shippingPolicy: env.SHIPPING_POLICY || "",
 		returnPolicy: env.RETURN_POLICY || "",
 		vertical: env.MERCHANT_VERTICAL || "general retail",
@@ -82,7 +83,7 @@ async function loadRawCatalog(env: Env): Promise<Catalog<RawProduct>> {
 	const shop = configuredShop(env);
 	if (!shop) return { products: getCatalogWithLiveInventory(), source: "sample catalog" };
 	try {
-		const products = await fetchShopifyCatalog(shop, env.SHOPIFY_STORE_PASSWORD);
+		const products = await fetchShopifyCatalog(shop, env.SHOPIFY_STORE_PASSWORD, getMerchantConfig(env).currency);
 		return { products, source: `shopify (${shop})` };
 	} catch {
 		console.warn("[Catalog] Shopify is unavailable. Serving the sample catalog.");
@@ -97,14 +98,18 @@ async function getEnrichedCatalog(
 	const config = getMerchantConfig(env);
 	const cacheTtlSeconds = config.cacheTtl;
 	const shop = configuredShop(env);
-	// Legacy array-only entries cannot establish which store supplied the products.
-	const cacheKey = shop ? `enriched-catalog:v2:shop:${shop}` : "enriched-catalog:v2:demo";
+	// Older entries do not identify the currency and inventory units used for descriptions.
+	const cacheKey = shop ? `enriched-catalog:v3:shop:${shop}:${config.currency}` : "enriched-catalog:v3:demo";
 	const cached = await env.ENRICHMENT_CACHE.get<Catalog<EnrichedProduct>>(cacheKey, "json");
 	if (cached) {
 		return cached;
 	}
 
 	const raw = await loadRawCatalog(env);
+	if (raw.fallbackReason) {
+		const reason = raw.fallbackReason;
+		return { ...raw, products: raw.products.map((product) => fallbackEnrichment(product, reason)) };
+	}
 	const catalog = raw.products;
 
 	// Enrich with Workers AI, or fall back to rule-based enrichment
@@ -132,8 +137,6 @@ async function getEnrichedCatalog(
 	}
 
 	const result = { ...raw, products: enriched };
-	// A temporary outage must not replace the real shop's cached inventory.
-	if (result.fallbackReason) return result;
 	const kvWrite = env.ENRICHMENT_CACHE.put(
 		cacheKey,
 		JSON.stringify(result),
@@ -196,7 +199,7 @@ function generateLlmsTxt(
 - **Total products**: ${products.length} (${inStockProducts.length} in stock, ${outOfStockProducts.length} out of stock)
 - **Categories**: ${categories.join(", ")}
 - **Description provenance**: ${enrichmentStatus(products)}. Fallback descriptions use the existing catalog rules; unverified cached entries predate provenance metadata.
-- **Pricing**: All prices in ${config.currency}, tax not included
+- **Pricing**: All prices in ${products[0]?.currency ?? config.currency}, tax not included
 `;
 
 	if (config.shippingPolicy) {
@@ -213,9 +216,9 @@ function generateLlmsTxt(
 
 	for (const product of inStockProducts) {
 		txt += `### ${product.name}\n`;
-		txt += `- **Price**: $${product.price}\n`;
+		txt += `- **Price**: ${formatPrice(product)}\n`;
 		txt += `- **Category**: ${product.category}\n`;
-		txt += `- **Availability**: In stock${product.stockCount > 0 ? ` (${product.stockCount} available)` : ""}\n`;
+		txt += `- **Availability**: ${formatAvailability(product)}\n`;
 		txt += `- **Summary**: ${product.agentSummary}\n`;
 		txt += `- **Best for**: ${product.bestFor}\n`;
 		txt += `- **Use cases**: ${product.useCaseTags.join(", ")}\n`;
@@ -238,7 +241,7 @@ function generateLlmsTxt(
 		txt += `## Currently Out of Stock\n\n`;
 		for (const product of outOfStockProducts) {
 			txt += `### ${product.name}\n`;
-			txt += `- **Price**: $${product.price}\n`;
+			txt += `- **Price**: ${formatPrice(product)}\n`;
 			txt += `- **Category**: ${product.category}\n`;
 			txt += `- **Availability**: Out of stock\n`;
 			txt += `- **Summary**: ${product.agentSummary}\n`;
@@ -248,7 +251,7 @@ function generateLlmsTxt(
 
 	txt += `## Optional
 
-- [Raw product catalog JSON](/api/products): Complete product data in JSON format with all specifications
+- [Raw product catalog JSON](/api/raw-catalog): Product data before enrichment
 - [API documentation](/api): Available API endpoints for programmatic access
 `;
 

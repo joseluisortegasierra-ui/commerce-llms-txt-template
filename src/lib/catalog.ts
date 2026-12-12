@@ -155,6 +155,7 @@ export const CATALOG: RawProduct[] = [
 export function getCatalogWithLiveInventory(): RawProduct[] {
 	return CATALOG.map((product) => ({
 		...product,
+		stockCountUnit: "units",
 		// Simulate slight inventory fluctuations
 		stockCount: product.inStock
 			? Math.max(1, product.stockCount + Math.floor(Math.random() * 5 - 2))

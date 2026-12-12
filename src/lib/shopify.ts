@@ -121,7 +121,7 @@ function extractSpecs(
  *   not exact inventory quantities. The stockCount here represents available
  *   variants, not units. For exact inventory, use the Shopify Admin API.
  */
-function mapShopifyProduct(product: ShopifyProduct): RawProduct {
+function mapShopifyProduct(product: ShopifyProduct, currency: string): RawProduct {
 	const description = stripHtml(product.body_html || "");
 	const prices = product.variants.map((v) => parseFloat(v.price));
 	const lowestPrice = Math.min(...prices);
@@ -136,12 +136,13 @@ function mapShopifyProduct(product: ShopifyProduct): RawProduct {
 		slug: product.handle,
 		name: product.title,
 		price: lowestPrice,
-		currency: "USD", // Overridden by STORE_CURRENCY env var in llms.txt output
+		currency,
 		category,
 		inStock: anyAvailable,
 		// This is the count of available *variants*, not inventory units.
 		// Shopify's public API doesn't expose exact inventory counts.
 		stockCount: availableCount,
+		stockCountUnit: "variants",
 		specs: extractSpecs(description, product),
 		description,
 		imageUrl: undefined,
@@ -158,6 +159,7 @@ function mapShopifyProduct(product: ShopifyProduct): RawProduct {
 export async function fetchShopifyCatalog(
 	storeDomain: string,
 	storePassword?: string,
+	currency = "USD",
 ): Promise<RawProduct[]> {
 	const baseUrl = `https://${storeDomain}`;
 	const headers: Record<string, string> = {};
@@ -230,5 +232,5 @@ export async function fetchShopifyCatalog(
 	console.log(
 		`[Shopify] Fetched ${allProducts.length} products across ${page - 1} page(s)`,
 	);
-	return allProducts.map(mapShopifyProduct);
+	return allProducts.map((product) => mapShopifyProduct(product, currency));
 }
