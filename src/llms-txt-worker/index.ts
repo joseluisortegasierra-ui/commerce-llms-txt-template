@@ -119,17 +119,17 @@ async function getEnrichedCatalog(
 				env.AI_MODEL,
 			);
 			console.log(
-				`[Enrichment] AI enrichment complete for ${enriched.length} products`,
+				`[Enrichment] ${enriched.filter((p) => p.enrichment?.mode === "model").length} model results, ${enriched.filter((p) => p.enrichment?.mode === "fallback").length} fallback results`,
 			);
 		} catch (err) {
 			console.log(`[Enrichment] AI call failed, using fallback: ${err}`);
-			enriched = catalog.map(fallbackEnrichment);
+			enriched = catalog.map((product) => fallbackEnrichment(product, "model-error"));
 		}
 	} else {
 		console.log(
 			`[Enrichment] No AI binding available (local dev), using fallback enrichment`,
 		);
-		enriched = catalog.map(fallbackEnrichment);
+		enriched = catalog.map((product) => fallbackEnrichment(product));
 	}
 
 	// Write to KV. Uses waitUntil so the response isn't blocked by the KV write.
@@ -167,6 +167,14 @@ interface MerchantConfig {
 	cacheTtl: number;
 }
 
+/** Old cache entries have no provenance; do not relabel them as model output. */
+function enrichmentStatus(products: EnrichedProduct[]): string {
+	const model = products.filter((p) => p.enrichment?.mode === "model").length;
+	const fallback = products.filter((p) => p.enrichment?.mode === "fallback").length;
+	const unknown = products.length - model - fallback;
+	return `${model} model, ${fallback} fallback, ${unknown} unverified cached`;
+}
+
 function generateLlmsTxt(
 	products: EnrichedProduct[],
 	full: boolean,
@@ -179,11 +187,12 @@ function generateLlmsTxt(
 
 	let txt = `# ${config.name}
 
-> ${config.description}. This catalog is dynamically generated with real-time inventory and AI-enriched product descriptions optimized for agent consumption.
+> ${config.description}. This catalog contains product descriptions and inventory from the configured catalog source.
 
 - **Generated**: ${now}
 - **Total products**: ${products.length} (${inStockProducts.length} in stock, ${outOfStockProducts.length} out of stock)
 - **Categories**: ${categories.join(", ")}
+- **Description provenance**: ${enrichmentStatus(products)}. Fallback descriptions use the existing catalog rules; unverified cached entries predate provenance metadata.
 - **Pricing**: All prices in ${config.currency}, tax not included
 `;
 
@@ -357,3 +366,4 @@ app.get("/api/raw-catalog", async (c) => {
 });
 
 export default app;
+
