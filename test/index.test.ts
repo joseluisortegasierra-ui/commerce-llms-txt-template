@@ -1,5 +1,64 @@
-import { SELF } from "cloudflare:test";
-import { describe, it, expect } from "vitest";
+import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import worker from "../src/llms-txt-worker";
+
+describe("catalog origin at the HTTP endpoints", () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	function client() {
+		const records = new Map<string, string>();
+		const kv = {
+			get: async (key: string) => JSON.parse(records.get(key) ?? "null"),
+			put: async (key: string, value: string) => { records.set(key, value); },
+		} as unknown as KVNamespace;
+		return async (path: string, shop: string) => {
+			const ctx = createExecutionContext();
+			const response = await worker.request(path, {}, {
+				ENRICHMENT_CACHE: kv, SHOPIFY_STORE_DOMAIN: shop,
+			}, ctx);
+			await waitOnExecutionContext(ctx);
+			return response;
+		};
+	}
+
+	it("labels a fallback on every surface and retries the store when it recovers", async () => {
+		const request = client();
+		const shop = "books.myshopify.com";
+		const fetchStore = vi.fn(async () => new Response(null, { status: 503 }));
+		vi.stubGlobal("fetch", fetchStore);
+
+		for (const path of ["/api/raw-catalog", "/api/products", "/api/products/little-ripper-70-skis"]) {
+			const response = await request(path, shop);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({ source: "sample catalog", fallbackReason: "shopify-unavailable" });
+		}
+		for (const path of ["/llms.txt", "/llms-full.txt"]) {
+			const response = await request(path, shop);
+			expect(await response.text()).toContain("sample catalog");
+			expect(response.headers.get("cache-control")).toBe("no-store");
+		}
+		const unavailable = await request("/api/products/store-only-item", shop);
+		expect(unavailable.status).toBe(503);
+		expect(unavailable.headers.get("cache-control")).toBe("no-store");
+		fetchStore.mockImplementation(async () => Response.json({ products: [] }));
+		const recovered = await request("/api/products", shop);
+		expect(await recovered.json()).toMatchObject({ source: `shopify (${shop})`, productCount: 0 });
+		expect((await request("/api/products/store-only-item", shop)).status).toBe(404);
+	});
+
+	it("keeps the demonstration and each configured storefront in separate caches", async () => {
+		const request = client();
+		const fetchStore = vi.fn(async () => Response.json({ products: [] }));
+		vi.stubGlobal("fetch", fetchStore);
+		expect(await (await request("/api/products", "")).json()).toMatchObject({ source: "sample catalog" });
+		for (const shop of ["one.myshopify.com", "two.myshopify.com", "one.myshopify.com"]) {
+			expect(await (await request("/api/products", shop)).json()).toMatchObject({
+				source: `shopify (${shop})`, productCount: 0,
+			});
+		}
+		expect(fetchStore).toHaveBeenCalledTimes(2);
+	});
+});
 
 describe("Commerce llms.txt", () => {
 	it("returns 200 and JSON on /api (service info)", async () => {

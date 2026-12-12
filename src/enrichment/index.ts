@@ -74,8 +74,14 @@ function createBudget(): EnrichmentBudget {
 			controller.abort(error);
 		}, ENRICHMENT_BUDGET_MS);
 	});
-	return { deadline, signal: controller.signal, timeout,
-		dispose: () => clearTimeout(timer) };
+	return {
+		deadline,
+		signal: controller.signal,
+		timeout,
+		dispose() {
+			if (timer !== undefined) clearTimeout(timer);
+		},
+	};
 }
 
 /** Bound the caller even when a provider fails to honor cancellation. */

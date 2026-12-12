@@ -36,6 +36,7 @@ interface RawCatalogResponse {
 
 interface EnrichedCatalogResponse {
 	merchant: string;
+	source: string;
 	productCount: number;
 	generatedAt: string;
 	products: EnrichedProduct[];
@@ -106,7 +107,6 @@ function App() {
 					<div className="badges">
 						<span className="badge badge-ai">Workers AI</span>
 						<span className="badge badge-kv">KV Cache</span>
-						<span className="badge badge-shopify">Shopify</span>
 					</div>
 					<h1>Commerce llms.txt</h1>
 					<p className="tagline">
@@ -153,7 +153,9 @@ function App() {
 							</div>
 							<div>
 								<span className="meta-label">Source</span>
-								<span className="meta-value">{raw.source}</span>
+								<span className="meta-value">{raw.source === enriched.source
+									? raw.source
+									: `Raw: ${raw.source} · Enriched: ${enriched.source}`}</span>
 							</div>
 							<div>
 								<span className="meta-label">Products</span>

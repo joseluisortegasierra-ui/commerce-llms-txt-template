@@ -46,7 +46,7 @@
 		"preview": "npm run build && vite preview",
 		"deploy": "npm run build && wrangler deploy",
 		"cf-typegen": "wrangler types",
-		"check": "tsc && vite build && wrangler deploy --dry-run",
+		"check": "tsc -b && vite build && wrangler deploy --dry-run",
 		"test": "vitest run"
 	},
 	"dependencies": {

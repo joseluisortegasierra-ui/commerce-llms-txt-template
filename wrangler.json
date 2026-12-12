@@ -28,7 +28,7 @@
 		"STORE_CURRENCY": "USD",
 		"SHIPPING_POLICY": "JLOSIC ",
 		"RETURN_POLICY": "JLOSIC ",
-		"SHOPIFY_STORE_DOMAIN": "JLOSIC ",
+		"SHOPIFY_STORE_DOMAIN": "",
 		"MERCHANT_VERTICAL": "general retail",
 		"ENRICHMENT_CACHE_TTL": "3600",
 		"AI_MODEL": "@cf/google/gemma-4-26b-a4b-it"
