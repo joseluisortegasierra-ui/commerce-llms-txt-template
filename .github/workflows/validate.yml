@@ -21,10 +21,8 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      - run: npm run check
-
-      - name: Bundle Worker for reviewed deployment
-        run: npx wrangler deploy --dry-run --outdir audit-bundle --upload-source-maps
+      - name: Check and bundle Worker for review
+        run: npm run check -- --outdir audit-bundle --upload-source-maps
       - uses: actions/upload-artifact@v4
         with:
           name: commerce-worker-${{ github.sha }}

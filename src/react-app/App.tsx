@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { formatAvailability, formatPrice } from "../lib/product-display";
 import "./App.css";
 
 // ---------------------------------------------------------------------------
@@ -14,6 +15,7 @@ interface RawProduct {
 	category: string;
 	inStock: boolean;
 	stockCount: number;
+	stockCountUnit?: "units" | "variants";
 	specs: Record<string, string>;
 	description: string;
 	imageUrl?: string;
@@ -202,13 +204,11 @@ function App() {
 										<dd>{rawProduct.category}</dd>
 										<dt>Price</dt>
 										<dd>
-											{rawProduct.currency} {rawProduct.price.toFixed(2)}
+											{formatPrice(rawProduct)}
 										</dd>
 										<dt>Stock</dt>
 										<dd>
-											{rawProduct.inStock
-												? `${rawProduct.stockCount} in stock`
-												: "out of stock"}
+											{formatAvailability(rawProduct)}
 										</dd>
 										<dt>Description</dt>
 										<dd className="desc">

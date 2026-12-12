@@ -12,6 +12,7 @@
  */
 
 import type { RawProduct, EnrichedProduct } from "../lib/types";
+import { formatAvailability, formatPrice } from "../lib/product-display";
 
 function buildEnrichmentPrompt(vertical: string): string {
 	return `You are a product expert helping AI shopping agents understand ${vertical}. 
@@ -136,9 +137,9 @@ async function enrichProductBeforeDeadline(
 
 	const productContext = `Product: ${product.name}
 Category: ${product.category}
-Price: $${product.price}
+Price: ${formatPrice(product)}
 Description: ${product.description}
-In Stock: ${product.inStock ? `Yes (${product.stockCount} available)` : "No - out of stock"}
+Availability: ${formatAvailability(product)}
 
 Raw Specifications:
 ${specsText}`;
@@ -244,7 +245,7 @@ export function fallbackEnrichment(
 	return {
 		...product,
 		enrichment,
-		agentSummary: `${product.name} — ${product.description} Priced at $${product.price}.`,
+		agentSummary: `${product.name} — ${product.description} Priced at ${formatPrice(product)}.`,
 		useCaseTags: [product.category],
 		highlights: Object.entries(product.specs)
 			.slice(0, 3)
