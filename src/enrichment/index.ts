@@ -35,10 +35,64 @@ Respond in valid JSON only, no markdown fencing:
  * which returns a union across all model output types.
  */
 interface AiTextGeneration {
-	run(model: string, input: Record<string, unknown>): Promise<unknown>;
+	run(
+		model: string,
+		input: Record<string, unknown>,
+		options?: { signal?: AbortSignal; rejectIfBusy?: boolean },
+	): Promise<unknown>;
 }
 
 const DEFAULT_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+/** One budget for the complete cold-cache catalog, not for each batch. */
+export const ENRICHMENT_BUDGET_MS = 8_000;
+type FallbackReason = NonNullable<EnrichedProduct["enrichment"]>["reason"];
+
+class EnrichmentDeadlineError extends Error {
+	constructor() {
+		super("Catalog enrichment deadline exceeded");
+		this.name = "EnrichmentDeadlineError";
+	}
+}
+
+interface EnrichmentBudget {
+	deadline: number;
+	signal: AbortSignal;
+	timeout: Promise<never>;
+	dispose(): void;
+}
+
+/** A single cancellation signal and timer cover every batch in one catalog. */
+function createBudget(): EnrichmentBudget {
+	const deadline = Date.now() + ENRICHMENT_BUDGET_MS;
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			const error = new EnrichmentDeadlineError();
+			// Settle our deadline before a provider's abort handler can reject.
+			reject(error);
+			controller.abort(error);
+		}, ENRICHMENT_BUDGET_MS);
+	});
+	return { deadline, signal: controller.signal, timeout,
+		dispose: () => clearTimeout(timer) };
+}
+
+/** Bound the caller even when a provider fails to honor cancellation. */
+async function runBeforeDeadline(
+	ai: AiTextGeneration,
+	model: string,
+	input: Record<string, unknown>,
+	budget: EnrichmentBudget,
+): Promise<unknown> {
+	if (budget.signal.aborted || Date.now() >= budget.deadline) {
+		throw new EnrichmentDeadlineError();
+	}
+	return Promise.race([
+		ai.run(model, input, { signal: budget.signal, rejectIfBusy: true }),
+		budget.timeout,
+	]);
+}
 
 /**
  * Enrich a single product using Workers AI.
@@ -52,6 +106,24 @@ export async function enrichProduct(
 	vertical: string,
 	model: string = DEFAULT_AI_MODEL,
 ): Promise<EnrichedProduct> {
+	const budget = createBudget();
+	try {
+		return await enrichProductBeforeDeadline(product, ai, vertical, model, budget);
+	} finally {
+		budget.dispose();
+	}
+}
+
+async function enrichProductBeforeDeadline(
+	product: RawProduct,
+	ai: AiTextGeneration,
+	vertical: string,
+	model: string,
+	budget: EnrichmentBudget,
+): Promise<EnrichedProduct> {
+	if (budget.signal.aborted || Date.now() >= budget.deadline) {
+		return fallbackEnrichment(product, "deadline-exceeded");
+	}
 	const specsText = Object.entries(product.specs)
 		.map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`)
 		.join("\n");
@@ -66,25 +138,36 @@ Raw Specifications:
 ${specsText}`;
 
 	try {
-		const result = (await ai.run(model, {
+		const result = (await runBeforeDeadline(ai, model, {
 			messages: [
 				{ role: "system", content: buildEnrichmentPrompt(vertical) },
 				{ role: "user", content: productContext },
 			],
-		})) as { response?: string };
-
-		const responseText = result.response ?? "";
-		const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-		if (!jsonMatch) {
-			return fallbackEnrichment(product);
+		}, budget)) as { response?: string };
+		if (budget.signal.aborted || Date.now() >= budget.deadline) {
+			return fallbackEnrichment(product, "deadline-exceeded");
 		}
 
-		const parsed = JSON.parse(jsonMatch[0]);
+		const responseText = typeof result?.response === "string" ? result.response : "";
+		const jsonMatch = responseText.match(/\{[\s\S]*\}/);
+		if (!jsonMatch) {
+			return fallbackEnrichment(product, "invalid-response");
+		}
+
+		let parsed;
+		try {
+			parsed = JSON.parse(jsonMatch[0]);
+		} catch {
+			return fallbackEnrichment(product, "invalid-response");
+		}
+		if (!parsed || typeof parsed.agentSummary !== "string" || !parsed.agentSummary.trim()) {
+			return fallbackEnrichment(product, "invalid-response");
+		}
 
 		return {
 			...product,
-			agentSummary:
-				parsed.agentSummary ?? fallbackEnrichment(product).agentSummary,
+			enrichment: { mode: "model", model },
+			agentSummary: parsed.agentSummary,
 			useCaseTags: Array.isArray(parsed.useCaseTags) ? parsed.useCaseTags : [],
 			highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
 			bestFor: parsed.bestFor ?? "",
@@ -93,7 +176,8 @@ ${specsText}`;
 		console.error(
 			`Enrichment failed for ${product.slug}: ${err}. Using fallback.`,
 		);
-		return fallbackEnrichment(product);
+		return fallbackEnrichment(product, err instanceof EnrichmentDeadlineError
+			? "deadline-exceeded" : "model-error");
 	}
 }
 
@@ -112,16 +196,25 @@ export async function enrichCatalog(
 	// Each batch runs in parallel; batches run sequentially.
 	const BATCH_SIZE = 5;
 	const results: EnrichedProduct[] = [];
+	const budget = createBudget();
 
-	for (let i = 0; i < products.length; i += BATCH_SIZE) {
-		const batch = products.slice(i, i + BATCH_SIZE);
-		const enriched = await Promise.all(
-			batch.map((p) => enrichProduct(p, ai, vertical, model)),
-		);
-		results.push(...enriched);
+	try {
+		for (let i = 0; i < products.length; i += BATCH_SIZE) {
+			if (budget.signal.aborted || Date.now() >= budget.deadline) {
+				results.push(...products.slice(i).map((product) =>
+					fallbackEnrichment(product, "deadline-exceeded")));
+				break;
+			}
+			const batch = products.slice(i, i + BATCH_SIZE);
+			const enriched = await Promise.all(
+				batch.map((p) => enrichProductBeforeDeadline(p, ai, vertical, model, budget)),
+			);
+			results.push(...enriched);
+		}
+		return results;
+	} finally {
+		budget.dispose();
 	}
-
-	return results;
 }
 
 /**
@@ -132,14 +225,19 @@ export async function enrichCatalog(
  * The point of the fallback is to show what the output SHOULD look like,
  * not to generate it algorithmically from specs.
  */
-export function fallbackEnrichment(product: RawProduct): EnrichedProduct {
+export function fallbackEnrichment(
+	product: RawProduct,
+	reason: FallbackReason = "model-unavailable",
+): EnrichedProduct {
+	const enrichment = { mode: "fallback" as const, reason };
 	const custom = FALLBACK_ENRICHMENTS[product.slug];
 	if (custom) {
-		return { ...product, ...custom };
+		return { ...product, ...custom, enrichment };
 	}
 	// Generic fallback for unknown products
 	return {
 		...product,
+		enrichment,
 		agentSummary: `${product.name} — ${product.description} Priced at $${product.price}.`,
 		useCaseTags: [product.category],
 		highlights: Object.entries(product.specs)
@@ -295,3 +393,4 @@ const FALLBACK_ENRICHMENTS: Record<
 			"Parents teaching a toddler to ski who want to stay upright and in control without hiring an instructor.",
 	},
 };
+
